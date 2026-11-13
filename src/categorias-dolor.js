@@ -1,12 +1,6 @@
 // ─── Categorías de dolor — única fuente de verdad ───
-// Antes esta lista vivía repetida (con pequeñas diferencias) en 3 funciones
-// distintas de server.js: agruparDolores(), agruparSentTema(), y el MAPA de
-// /api/dolor-comentarios. Cuando se agregaba una palabra clave en un lugar
-// y se olvidaba en otro, los nombres dejaban de coincidir entre la nube de
-// burbujas y "sentimiento por tema", y al hacer clic en una burbuja no
-// aparecían todos los comentarios que sí contaba esa burbuja.
-// Ahora las 3 funciones se alimentan de esta única lista — un solo lugar
-// para agregar o ajustar categorías.
+// Agrupa las quejas ("dolor" que detecta la IA) en categorías fijas para que
+// las listas, los filtros y los informes usen siempre los mismos nombres.
 
 export const CATEGORIAS_DOLOR = [
   ['Motos en banqueta', ['banqueta', 'acera', 'moto en la', 'motos en la', 'motociclistas en']],
@@ -41,7 +35,7 @@ export function categoriaDe(textoDolor) {
   return null;
 }
 
-// Devuelve { nombreCategoria: [claves...] } — útil para armar condiciones SQL (dolor-comentarios)
+// Devuelve { nombreCategoria: [claves...] } — útil para filtrar comentarios por categoría
 export function mapaCategorias() {
   const mapa = {};
   for (const [nombre, claves] of CATEGORIAS_DOLOR) mapa[nombre] = claves;

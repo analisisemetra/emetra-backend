@@ -3,8 +3,9 @@
 // metadata arriba), clasifica cada comentario y lo guarda en la base.
 import XLSX from 'xlsx';
 import { pool } from './db.js';
-import { clasificarSentimiento, detectarZona, detectarDolor, UMBRAL_DUDOSO } from './sentimiento.js';
-import { hayApiKey, clasificarConIA } from './clasificador-ia.js';
+import crypto from 'crypto';
+import { UMBRAL_DUDOSO } from './sentimiento.js';
+import { guardarMenciones, procesarTodoPendiente } from './ingesta.js';
 
 // Busca la fila que tiene los encabezados reales (Name, Comment, Date...)
 function encontrarEncabezado(filas) {
@@ -58,7 +59,7 @@ function mapaColumnas(encabezado) {
 }
 
 // Procesa un buffer de archivo .xlsx. Devuelve un resumen de la carga.
-export async function procesarXlsx(buffer, { archivo, subidoPor }) {
+export async function procesarXlsx(buffer, { archivo, subidoPor, paginaId = null }) {
   const wb = XLSX.read(buffer, { type: 'buffer' });
   const ws = wb.Sheets[wb.SheetNames[0]];
   const filas = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' });
@@ -90,8 +91,6 @@ export async function procesarXlsx(buffer, { archivo, subidoPor }) {
   );
   const cargaId = cargaRes.rows[0].id;
 
-  let total = 0, positivos = 0, negativos = 0, neutros = 0, dudosos = 0;
-
   const valor = (fila, idx) => idx !== undefined ? String(fila[idx] ?? '').trim() : '';
   const numero = (fila, idx) => {
     if (idx === undefined) return null;
@@ -107,7 +106,12 @@ export async function procesarXlsx(buffer, { archivo, subidoPor }) {
     if (!texto) continue;
     let fecha = null;
     if (cols.fecha !== undefined) {
-      const f = new Date(valor(fila, cols.fecha));
+      // ExportComments entrega "AAAA-MM-DD HH:MM:SS" en hora UTC (verificado contra el
+      // id de los tweets). Le agregamos la "Z" para que se lea como UTC sin importar
+      // la zona horaria del servidor; así el cuadro por hora sale en hora de Guatemala.
+      let crudo = String(valor(fila, cols.fecha) || '').trim();
+      if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(crudo)) crudo = crudo.replace(' ', 'T') + 'Z';
+      const f = new Date(crudo);
       if (!isNaN(f.getTime())) fecha = f.toISOString();
     }
     registros.push({
@@ -125,76 +129,30 @@ export async function procesarXlsx(buffer, { archivo, subidoPor }) {
     });
   }
 
-  // 2) Clasifica: con IA (Claude) si hay API key; si no, con el clasificador básico
-  const usarIA = hayApiKey();
-  let clasificaciones;
-  if (usarIA && registros.length > 0) {
-    try {
-      clasificaciones = await clasificarConIA(registros.map(r => r.texto));
-    } catch (e) {
-      console.error('Falló la IA, usando clasificador básico:', e.message);
-      clasificaciones = null;
-    }
+  // 2) Guarda (sin duplicar: si subes el mismo Excel dos veces, no se repiten)
+  //    y manda a analizar con IA. El ruido se separa sin gastar IA.
+  const postRef = fuenteUrl ? 'url:' + fuenteUrl.split('?')[0].replace(/\/$/, '').slice(0, 300) : null;
+  for (const r of registros) {
+    r.postRef = postRef;
+    r.plataformaId = r.permalink
+      ? 'link:' + r.permalink.slice(0, 300)
+      : 'hash:' + crypto.createHash('sha1').update(`${red}|${r.autor}|${r.fecha}|${r.texto}`).digest('hex');
   }
+  const g = await guardarMenciones(registros, { cargaId, red, origen: 'excel', paginaId });
+  const a = await procesarTodoPendiente();
 
-  // 3) Prepara cada fila con su clasificación (todavía en memoria, sin tocar la BD)
-  const filasListas = [];
-  for (let k = 0; k < registros.length; k++) {
-    const r = registros[k];
-    let sentimiento, confianza, dolor, zona, direccion = null, senalado = null;
-    let emocion = null, tema_ia = null, intensidad = null, resumen = null;
-    if (clasificaciones && clasificaciones[k]) {
-      const cl = clasificaciones[k];
-      sentimiento = cl.sentimiento;
-      confianza = cl.confianza;
-      dolor = cl.dolor || detectarDolor(r.texto);
-      zona = cl.zona || detectarZona(r.texto);
-      direccion = cl.direccion || null;
-      senalado = cl.senalado || null;
-      emocion = cl.emocion || null;
-      tema_ia = cl.tema || null;
-      intensidad = cl.intensidad || null;
-      resumen = cl.resumen || null;
-    } else {
-      const c = clasificarSentimiento(r.texto);
-      sentimiento = c.sentimiento; confianza = c.confianza;
-      dolor = detectarDolor(r.texto);
-      zona = detectarZona(r.texto);
-    }
-    const esDudoso = confianza < UMBRAL_DUDOSO;
-
-    filasListas.push([cargaId, r.autor, r.profileId, r.username, red, r.fecha, r.likes, r.texto, r.permalink, sentimiento, confianza, zona, dolor, r.followers, r.bio, r.ubicacion, r.verificado, direccion, senalado, emocion, tema_ia, intensidad, resumen]);
-
-    total++;
-    if (sentimiento === 'positivo') positivos++;
-    else if (sentimiento === 'negativo') negativos++;
-    else neutros++;
-    if (esDudoso) dudosos++;
-  }
-
-  // 4) Inserta en LOTES (100 filas por query) en vez de una query por comentario.
-  //    Con 1,000 comentarios esto son ~10 queries en vez de 1,000 — mucho más rápido.
-  const COLUMNAS = 23;
-  const LOTE_INSERT = 100;
-  for (let i = 0; i < filasListas.length; i += LOTE_INSERT) {
-    const lote = filasListas.slice(i, i + LOTE_INSERT);
-    const placeholders = lote.map((_, fi) => {
-      const base = fi * COLUMNAS;
-      const nums = Array.from({ length: COLUMNAS }, (_, ci) => `$${base + ci + 1}`);
-      return `(${nums.join(',')})`;
-    }).join(',');
-    const valores = lote.flat();
-    await pool.query(
-      `INSERT INTO menciones (carga_id, autor, profile_id, username, red, fecha, likes, texto, permalink, sentimiento, confianza, zona, dolor, followers, bio, ubicacion, verificado, direccion, senalado, emocion, tema_ia, intensidad, resumen)
-       VALUES ${placeholders}`,
-      valores
-    );
-  }
-
+  const { rows: [c] } = await pool.query(`SELECT COUNT(*)::int AS total,
+      SUM(CASE WHEN sentimiento='positivo' THEN 1 ELSE 0 END)::int AS positivos,
+      SUM(CASE WHEN sentimiento='negativo' THEN 1 ELSE 0 END)::int AS negativos,
+      SUM(CASE WHEN sentimiento='neutro' THEN 1 ELSE 0 END)::int AS neutros,
+      SUM(CASE WHEN confianza < ${UMBRAL_DUDOSO} AND revisado=false THEN 1 ELSE 0 END)::int AS dudosos
+    FROM menciones WHERE carga_id=$1 AND COALESCE(es_ruido,false)=false`, [cargaId]);
+  const total = c.total, positivos = c.positivos || 0, negativos = c.negativos || 0, neutros = c.neutros || 0, dudosos = c.dudosos || 0;
   await pool.query(
     `UPDATE cargas SET total=$1, positivos=$2, negativos=$3, neutros=$4, dudosos=$5 WHERE id=$6`,
     [total, positivos, negativos, neutros, dudosos, cargaId]
   );
 
-  return { cargaId, archivo, red, total, positivos, negativos, neutros, dudosos, motor: usarIA ? 'IA' : 'básico' };
+  return { cargaId, archivo, red, total, positivos, negativos, neutros, dudosos, nuevos: g.insertados, repetidos: g.duplicados, ruido: g.ruido,
+    analizadosIA: a.analizados || 0, pausadoPorTope: !!a.pausado, motor: a.sinIA ? 'básico' : 'IA' };
 }

@@ -1,6 +1,8 @@
 // ─── Lector de feeds RSS de Google Alerts ───
 // Lee cada fuente registrada, extrae las menciones nuevas y las guarda.
 import { pool } from './db.js';
+import { medioDeEnlace } from './medios.js';
+import { avisar, esc } from './telegram.js';
 
 // Quita etiquetas HTML de un texto
 function limpiarHtml(s) {
@@ -45,27 +47,30 @@ function parsearFeed(xml) {
   return entradas;
 }
 
-// Lee UNA fuente y guarda sus menciones nuevas. Devuelve cuántas nuevas encontró.
+// Lee UNA fuente y guarda sus menciones nuevas. Si una fuente falla 3 veces
+// seguidas, avisa por Telegram (para no enterarse tarde de que dejó de funcionar).
 async function leerFuente(fuente) {
   let nuevas = 0;
   try {
-    const resp = await fetch(fuente.url, { headers: { 'User-Agent': 'Mozilla/5.0 (EMETRA-Sentinela)' } });
-    if (!resp.ok) return 0;
+    const resp = await fetch(fuente.url, { headers: { 'User-Agent': 'Mozilla/5.0 (EMETRA-Analitica)' } });
+    if (!resp.ok) throw new Error('respondió ' + resp.status);
     const xml = await resp.text();
     const entradas = parsearFeed(xml);
     for (const e of entradas) {
-      // Inserta si el guid no existe (evita duplicados)
       const r = await pool.query(
-        `INSERT INTO menciones_alertas (fuente_id, fuente_nombre, titulo, enlace, resumen, publicado, guid)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)
+        `INSERT INTO menciones_alertas (fuente_id, fuente_nombre, titulo, enlace, resumen, publicado, guid, medio)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT (guid) DO NOTHING RETURNING id`,
         [fuente.id, fuente.nombre, e.titulo, e.enlace, e.contenido,
-         e.publicado ? new Date(e.publicado) : null, e.guid]
+         e.publicado ? new Date(e.publicado) : null, e.guid, medioDeEnlace(e.enlace, fuente.nombre)]
       );
       if (r.rowCount > 0) nuevas++;
     }
+    await pool.query(`UPDATE fuentes_rss SET fallos=0, ultimo_error=NULL, ultima_lectura=now() WHERE id=$1`, [fuente.id]);
   } catch (err) {
     console.error('Error leyendo fuente', fuente.nombre, err.message);
+    const { rows } = await pool.query(`UPDATE fuentes_rss SET fallos=COALESCE(fallos,0)+1, ultimo_error=$1 WHERE id=$2 RETURNING fallos`, [String(err.message).slice(0, 200), fuente.id]);
+    if (rows[0]?.fallos === 3) await avisar(`⚠️ <b>EMETRA Analítica</b>\nLa fuente de noticias "${esc(fuente.nombre)}" falló 3 veces seguidas (${esc(err.message)}). Revisa su enlace en Ajustes.`, 'fallas');
   }
   return nuevas;
 }

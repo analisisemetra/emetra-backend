@@ -2,7 +2,8 @@
 // Filosofía: TAJANTE AL MEDIR, HUMANO AL ACTUAR.
 // El sistema mide y ordena sin rodeos, pero la etiqueta final de "ataque
 // coordinado" y la decisión de actuar la pone siempre una persona.
-import { pool } from './db.js';
+import { query } from './db.js';
+import { condFecha } from './filtros.js';
 
 // Normaliza texto para comparar (sin acentos, sin signos, minúsculas)
 function norm(s) {
@@ -33,16 +34,16 @@ function postDe(permalink) {
 }
 
 // ─── Análisis principal ───
-export async function analizarAmenazas() {
-  // Trae todas las menciones con identidad
-  const { rows: menciones } = await pool.query(`
-    SELECT id, autor, username, profile_id, red, fecha, texto, sentimiento, permalink, followers
+export async function analizarAmenazas({ dias = null } = {}) {
+  // Trae las menciones con identidad (sin ruido) del periodo elegido
+  const { rows: menciones } = await query(`
+    SELECT id, autor, username, profile_id, red, fecha, texto, sentimiento, permalink, followers, post_ref
     FROM menciones
-    WHERE profile_id IS NOT NULL AND profile_id <> ''
+    WHERE profile_id IS NOT NULL AND profile_id <> '' AND COALESCE(es_ruido,false)=false AND ${condFecha(dias, 'fecha')}
     ORDER BY fecha NULLS LAST`);
 
   if (menciones.length === 0) {
-    return { cuentas: [], patrones: { sincronia: [], lenguaje: [], objetivo: [] }, resumen: vacio() };
+    return { cuentas: [], patrones: { sincronia: [], lenguaje: [], objetivo: [] }, red: { nodos: [], aristas: [] }, amplificadores: [], resumen: vacio() };
   }
 
   // Agrupa por cuenta (profile_id)
@@ -57,7 +58,7 @@ export async function analizarAmenazas() {
     const c = cuentas.get(m.profile_id);
     c.comentarios.push(m);
     if (m.sentimiento === 'negativo') c.negativos++;
-    const p = postDe(m.permalink); if (p) c.posts.add(p);
+    const p = m.post_ref || postDe(m.permalink); if (p) c.posts.add(p);
     if (m.followers != null) c.followers = m.followers;
   }
 
@@ -66,7 +67,7 @@ export async function analizarAmenazas() {
   const sincronia = [];
   const porPost = new Map();
   for (const m of menciones) {
-    const p = postDe(m.permalink); if (!p || !m.fecha) continue;
+    const p = m.post_ref || postDe(m.permalink); if (!p || !m.fecha) continue;
     if (!porPost.has(p)) porPost.set(p, []);
     porPost.get(p).push(m);
   }
@@ -77,7 +78,7 @@ export async function analizarAmenazas() {
         if (lista[i].profile_id === lista[j].profile_id) continue;
         const dt = Math.abs(new Date(lista[i].fecha) - new Date(lista[j].fecha)) / 60000;
         if (dt <= 5 && lista[i].sentimiento === 'negativo' && lista[j].sentimiento === 'negativo') {
-          sincronia.push({ post, a: lista[i].autor, b: lista[j].autor, minutos: Math.round(dt * 10) / 10 });
+          sincronia.push({ post, a: lista[i].autor, b: lista[j].autor, aId: lista[i].profile_id, bId: lista[j].profile_id, minutos: Math.round(dt * 10) / 10 });
           sincroniaCuenta.set(lista[i].profile_id, (sincroniaCuenta.get(lista[i].profile_id) || 0) + 1);
           sincroniaCuenta.set(lista[j].profile_id, (sincroniaCuenta.get(lista[j].profile_id) || 0) + 1);
         }
@@ -109,7 +110,7 @@ export async function analizarAmenazas() {
         if (grupo[i].profile_id === grupo[j].profile_id) continue;
         const sim = similitud(grupo[i].texto, grupo[j].texto);
         if (sim >= 0.6) {
-          lenguaje.push({ a: grupo[i].autor, b: grupo[j].autor, similitud: Math.round(sim * 100) });
+          lenguaje.push({ a: grupo[i].autor, b: grupo[j].autor, aId: grupo[i].profile_id, bId: grupo[j].profile_id, similitud: Math.round(sim * 100) });
           lenguajeCuenta.set(grupo[i].profile_id, Math.max(lenguajeCuenta.get(grupo[i].profile_id) || 0, sim));
           lenguajeCuenta.set(grupo[j].profile_id, Math.max(lenguajeCuenta.get(grupo[j].profile_id) || 0, sim));
         }
@@ -180,7 +181,7 @@ export async function analizarAmenazas() {
   const objetivoMap = new Map();
   for (const m of menciones) {
     if (!hostilesIds.has(m.profile_id)) continue;
-    const p = postDe(m.permalink); if (!p) continue;
+    const p = m.post_ref || postDe(m.permalink); if (!p) continue;
     if (!objetivoMap.has(p)) objetivoMap.set(p, { post: p, ataques: 0, cuentas: new Set(), enlace: m.permalink });
     const o = objetivoMap.get(p); o.ataques++; o.cuentas.add(m.profile_id);
   }
@@ -202,8 +203,35 @@ export async function analizarAmenazas() {
     paresLenguaje: lenguaje.length,
   };
 
+  // ── RED DE COORDINACIÓN: quién se conecta con quién (sincronía o texto calcado) ──
+  const aristasMap = new Map();
+  const sumar = (a, b, tipo, valor) => {
+    if (!a || !b || a === b) return;
+    const k = a < b ? a + '|' + b : b + '|' + a;
+    if (!aristasMap.has(k)) aristasMap.set(k, { a: a < b ? a : b, b: a < b ? b : a, sincronia: 0, similitud: 0 });
+    const e = aristasMap.get(k);
+    if (tipo === 's') e.sincronia++; else e.similitud = Math.max(e.similitud, valor);
+  };
+  sincronia.forEach(x => sumar(x.aId, x.bId, 's'));
+  lenguaje.forEach(x => sumar(x.aId, x.bId, 'l', x.similitud));
+  const porId = new Map(listaCuentas.map(c => [c.profile_id, c]));
+  const aristas = [...aristasMap.values()].sort((x, y) => (y.sincronia * 10 + y.similitud) - (x.sincronia * 10 + x.similitud)).slice(0, 120);
+  const idsRed = new Set(aristas.flatMap(e => [e.a, e.b]));
+  const nodos = [...idsRed].map(id => porId.get(id)).filter(Boolean).slice(0, 60)
+    .map(c => ({ id: c.profile_id, autor: c.autor, username: c.username, red: c.red, puntaje: c.puntaje, nivel: c.nivel, bando: c.bando, negativos: c.negativos }));
+  const idsNodos = new Set(nodos.map(n => n.id));
+  const red = { nodos, aristas: aristas.filter(e => idsNodos.has(e.a) && idsNodos.has(e.b)) };
+
+  // ── AMPLIFICADORES: cuentas con mucho alcance que repiten la crítica ──
+  const amplificadores = listaCuentas
+    .filter(c => c.followers != null && c.followers >= 500 && c.negativos >= 1)
+    .map(c => ({ ...c, impacto: Math.round(c.followers * c.negativos / Math.max(c.comentarios, 1)) }))
+    .sort((a, b) => b.impacto - a.impacto).slice(0, 20);
+
   return {
     cuentas: listaCuentas,
+    red,
+    amplificadores,
     patrones: {
       sincronia: sincronia.slice(0, 30),
       lenguaje: lenguaje.slice(0, 30),
