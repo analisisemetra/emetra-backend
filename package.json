@@ -1,7 +1,7 @@
 {
-  "name": "emetra-sentinela-backend",
-  "version": "1.0.0",
-  "description": "Backend de EMETRA SENTINELA — Voz Ciudadana. Autenticación, usuarios, entidades y proyectos con PostgreSQL.",
+  "name": "emetra-analitica-backend",
+  "version": "2.0.0",
+  "description": "Servidor de EMETRA Analítica: análisis de opinión pública (Facebook, Instagram, TikTok, X y noticias) con PostgreSQL.",
   "type": "module",
   "main": "src/server.js",
   "engines": {
@@ -20,6 +20,7 @@
     "jsonwebtoken": "^9.0.2",
     "pg": "^8.12.0",
     "multer": "^1.4.5-lts.1",
-    "xlsx": "^0.18.5"
+    "xlsx": "^0.18.5",
+    "pdfkit": "^0.15.2"
   }
 }
