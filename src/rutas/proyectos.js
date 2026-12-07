@@ -28,10 +28,19 @@ export function condProyecto(p, params, col = 'texto') {
   params.push(`\\m(${claves.map(escRegex).join('|')})\\M`);
   return `${NORM(col)} ~ $${params.length}`;
 }
+// Para comentarios: hablan del proyecto si lo nombran ellos O si se escribieron en una publicación
+// que habla del proyecto (un «excelente trabajo» en una publicación de las bahías cuenta para las bahías).
+export function condProyectoComentario(p, params) {
+  const claves = clavesDe(p);
+  if (!claves.length) return 'FALSE';
+  params.push(`\\m(${claves.map(escRegex).join('|')})\\M`);
+  const n = params.length;
+  return `(${NORM('texto')} ~ $${n} OR post_ref IN (SELECT pp.post_ref FROM publicaciones pp WHERE pp.post_ref IS NOT NULL AND ${NORM('pp.texto')} ~ $${n}))`;
+}
 
 export async function medir(p, dias) {
   const params = [];
-  const c = condProyecto(p, params);
+  const c = condProyectoComentario(p, params);
   const actual = (await query(`SELECT COUNT(*)::int AS total,
       SUM(CASE WHEN sentimiento='positivo' THEN 1 ELSE 0 END)::int AS positivos,
       SUM(CASE WHEN sentimiento='negativo' THEN 1 ELSE 0 END)::int AS negativos
@@ -88,7 +97,7 @@ export default function (app) {
     if (!p) throw errorPublico('Proyecto no encontrado.', 404);
     const dias = leerDias(req);
     const params = [];
-    const where = `${SIN_RUIDO} AND ${condFecha(dias)} AND ${condProyecto(p, params)}`;
+    const where = `${SIN_RUIDO} AND ${condFecha(dias)} AND ${condProyectoComentario(p, params)}`;
     const coms = (await query(`SELECT id, fecha, red, autor, texto, sentimiento, emocion, dolor, senalado, es_peticion, peticion, zona, colonia, intensidad, permalink, post_ref, likes
       FROM menciones WHERE ${where} ORDER BY fecha DESC NULLS LAST LIMIT 2000`, params)).rows;
     const cuenta = (lista, campo, f = x => x) => { const m = new Map(); for (const c of lista) { const v = f(c[campo]); if (v) m.set(v, (m.get(v) || 0) + 1); } return [...m.entries()].map(([k, n]) => ({ k, n })).sort((a, b) => b.n - a.n); };

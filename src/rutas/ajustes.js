@@ -255,7 +255,25 @@ export default function (app) {
     res.json({ ok: true, ...r });
   }));
 
+  // Importaciones y análisis en lote. Cada importación muestra lo que de verdad se analizó y gastó en
+  // su análisis (que corre aparte, en lote); ese análisis no se repite como otra fila.
   app.get('/api/trabajos', ...A, ruta(async (req, res) => {
-    res.json((await query(`SELECT * FROM trabajos ORDER BY creado_en DESC LIMIT 10`)).rows);
+    const { rows } = await query(`SELECT * FROM trabajos ORDER BY creado_en DESC LIMIT 15`);
+    const ligados = rows.filter(t => t.tipo === 'historial_meta' && t.datos?.analisis).map(t => Number(t.datos.analisis));
+    const lotes = new Map(ligados.length
+      ? (await query(`SELECT id, estado, datos FROM trabajos WHERE id = ANY($1)`, [ligados])).rows.map(l => [l.id, l]) : []);
+    const vista = (t) => {
+      const d = t.datos || {};
+      if (t.tipo === 'analisis_lote') {
+        return { posts: null, comentarios: d.total ?? d.enviados ?? 0, analizados: d.aplicados || 0, gastado: d.gastado || 0, presupuesto: d.presupuesto ?? 0,
+          quedanFuera: d.quedanFuera || 0 };
+      }
+      const l = lotes.get(Number(d.analisis));
+      return { posts: d.posts || 0, comentarios: d.comentarios || 0, analizados: l ? (l.datos?.aplicados || 0) : 0, gastado: l ? (l.datos?.gastado || 0) : 0,
+        presupuesto: d.presupuesto ?? 0, analisisEstado: l ? (l.estado === 'terminado' ? 'terminado' : (l.datos?.fase || l.estado)) : null,
+        porAnalizar: l ? Math.max(0, (l.datos?.total || 0) - (l.datos?.aplicados || 0)) : 0, quedanFuera: l?.datos?.quedanFuera || 0,
+        saltadas: d.saltadas || 0 };
+    };
+    res.json(rows.filter(t => !(t.tipo === 'analisis_lote' && ligados.includes(t.id))).slice(0, 10).map(t => ({ ...t, vista: vista(t) })));
   }));
 }

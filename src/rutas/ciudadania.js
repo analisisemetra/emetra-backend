@@ -3,7 +3,7 @@ import { query } from '../db.js';
 import { requiereLogin, requiereAcuerdo, requiereAdmin } from '../auth.js';
 import { auditar, ruta, errorPublico, cacheGet, cacheSet, SIN_RUIDO, invalidarCache } from '../util.js';
 import { leerDias, condFecha } from '../filtros.js';
-import { ciudadania, emergentes, horario, lineaTiempo, filtroComentarios } from '../analitica.js';
+import { ciudadania, emergentes, horario, lineaTiempo, filtroComentarios, ORDEN_DIRIGIDOS, NOMBRE_DIRIGIDO, ETIQUETAS } from '../analitica.js';
 import { entidadesOcultas, filtrarPorTexto } from '../visibilidad.js';
 import { llamarIA, extraerJSON, hayIA } from '../ia.js';
 
@@ -90,7 +90,8 @@ Agrúpalas en 4 a 8 NARRATIVAS: historias o ideas que la gente repite (ej. "solo
     const orden = req.query.orden === 'intensidad' ? 'intensidad DESC NULLS LAST, fecha DESC NULLS LAST' : 'fecha DESC NULLS LAST, id DESC';
     const total = (await query(`SELECT COUNT(*)::int AS n FROM menciones WHERE ${where}`, params)).rows[0].n;
     const { rows } = await query(`SELECT id, red, fecha, autor, username, texto, permalink, post_ref, sentimiento, confianza, emocion, tema_ia AS tema,
-        intensidad, resumen, dolor, senalado, es_peticion, peticion, sobre_agente, zona, colonia, direccion, municipio, oculto, plataforma_id IS NOT NULL AND origen='meta' AS se_puede_ocultar
+        intensidad, resumen, dolor, senalado, es_peticion, peticion, sobre_agente, zona, colonia, direccion, municipio, oculto, plataforma_id IS NOT NULL AND origen='meta' AS se_puede_ocultar,
+        dirigido, etiquetas
       FROM menciones WHERE ${where} ORDER BY ${orden} LIMIT ${limite} OFFSET ${(pagina - 1) * limite}`, params);
     const ocultas = await entidadesOcultas(req.usuario);
     res.json({ datos: filtrarPorTexto(rows, 'texto', ocultas), total, pagina, paginas: Math.max(1, Math.ceil(total / limite)) });
@@ -100,7 +101,9 @@ Agrúpalas en 4 a 8 NARRATIVAS: historias o ideas que la gente repite (ej. "solo
     const temas = (await query(`SELECT DISTINCT tema_ia FROM menciones WHERE tema_ia IS NOT NULL ORDER BY 1`)).rows.map(r => r.tema_ia);
     const emociones = (await query(`SELECT DISTINCT emocion FROM menciones WHERE emocion IS NOT NULL ORDER BY 1`)).rows.map(r => r.emocion);
     const colonias = (await query(`SELECT colonia, COUNT(*)::int AS n FROM menciones WHERE colonia IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 300`)).rows.map(r => r.colonia);
-    res.json({ redes, temas, emociones, colonias });
+    res.json({ redes, temas, emociones, colonias,
+      dirigidos: ORDEN_DIRIGIDOS.map(k => ({ clave: k, nombre: NOMBRE_DIRIGIDO[k] })),
+      etiquetas: Object.entries(ETIQUETAS).map(([clave, nombre]) => ({ clave, nombre })) });
   }));
 
   // ── Calidad de la IA: revisión semanal de 20 comentarios al azar ──
@@ -113,21 +116,40 @@ Agrúpalas en 4 a 8 NARRATIVAS: historias o ideas que la gente repite (ej. "solo
       WHERE sentimiento_ia <> sentimiento_humano AND revisado_en >= now() - interval '90 days' GROUP BY 1,2 ORDER BY 3 DESC`)).rows;
     res.json({ revisados: r.revisados, aciertos: r.aciertos || 0, acierto: r.revisados ? Math.round((r.aciertos || 0) / r.revisados * 100) : null, revisadosEstaSemana: semana, metaSemanal: 20, errores });
   }));
+  // Muestra para revisar: cada comentario viene con su publicación, para decidir con el contexto
   app.get('/api/calidad-ia/muestra', ...L, requiereAdmin, ruta(async (req, res) => {
-    const { rows } = await query(`SELECT id, texto, red, sentimiento, emocion, tema_ia AS tema, resumen FROM menciones m
-      WHERE ${SIN_RUIDO} AND clasificado_por='ia' AND revisado=false AND NOT EXISTS (SELECT 1 FROM revision_ia r WHERE r.mencion_id=m.id)
+    const { rows } = await query(`SELECT m.id, m.texto, m.red, m.sentimiento, m.emocion, m.tema_ia AS tema, m.resumen, m.dirigido, m.etiquetas,
+        m.permalink, p.texto AS post_texto, p.enlace AS post_enlace, p.fecha AS post_fecha
+      FROM menciones m LEFT JOIN publicaciones p ON p.post_ref = m.post_ref
+      WHERE ${SIN_RUIDO.replace(/\b(es_ruido|de_la_pagina)\b/g, 'm.$1')} AND m.clasificado_por='ia' AND m.revisado=false
+        AND NOT EXISTS (SELECT 1 FROM revision_ia r WHERE r.mencion_id=m.id)
       ORDER BY random() LIMIT 20`);
     res.json(rows);
   }));
+  // Guarda (o corrige) la revisión de un comentario. Se puede cambiar cuantas veces haga falta:
+  // siempre se conserva lo que dijo la IA la primera vez, para medir su acierto.
   app.post('/api/calidad-ia/revisar', ...L, requiereAdmin, ruta(async (req, res) => {
-    const { id, sentimiento } = req.body || {};
-    if (!['positivo', 'negativo', 'neutro'].includes(sentimiento)) throw errorPublico('Sentimiento inválido.');
-    const { rows } = await query(`SELECT id, texto, sentimiento FROM menciones WHERE id=$1`, [id]);
-    if (!rows[0]) throw errorPublico('Comentario no encontrado.', 404);
-    await query(`INSERT INTO revision_ia (mencion_id, sentimiento_ia, sentimiento_humano, texto, revisado_por) VALUES ($1,$2,$3,$4,$5)`,
-      [id, rows[0].sentimiento, sentimiento, rows[0].texto, req.usuario.usuario]);
-    await query(`UPDATE menciones SET sentimiento=$1, confianza=1, revisado=true WHERE id=$2`, [sentimiento, id]);
+    const { id, sentimiento, dirigido } = req.body || {};
+    if (sentimiento != null && !['positivo', 'negativo', 'neutro'].includes(sentimiento)) throw errorPublico('Sentimiento inválido.');
+    if (dirigido != null && !ORDEN_DIRIGIDOS.includes(dirigido)) throw errorPublico('Valor inválido para «a quién va dirigido».');
+    if (sentimiento == null && dirigido == null) throw errorPublico('No hay nada que guardar.');
+    const { rows: [m] } = await query(`SELECT id, texto, sentimiento, dirigido FROM menciones WHERE id=$1`, [id]);
+    if (!m) throw errorPublico('Comentario no encontrado.', 404);
+    const { rows: [prev] } = await query(`SELECT id, sentimiento_ia, sentimiento_humano, dirigido_ia, dirigido_humano FROM revision_ia WHERE mencion_id=$1 ORDER BY id LIMIT 1`, [id]);
+    const sentIA = prev ? prev.sentimiento_ia : m.sentimiento;
+    const dirIA = prev ? (prev.dirigido_ia ?? (prev.dirigido_humano == null ? m.dirigido : null)) : m.dirigido;
+    const sentHum = sentimiento ?? prev?.sentimiento_humano ?? m.sentimiento;
+    const dirHum = dirigido ?? prev?.dirigido_humano ?? null;
+    if (prev) {
+      await query(`UPDATE revision_ia SET sentimiento_humano=$1, dirigido_ia=$2, dirigido_humano=$3, revisado_por=$4, actualizado_en=now() WHERE id=$5`,
+        [sentHum, dirIA, dirHum, req.usuario.usuario, prev.id]);
+    } else {
+      await query(`INSERT INTO revision_ia (mencion_id, sentimiento_ia, sentimiento_humano, dirigido_ia, dirigido_humano, texto, revisado_por) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [id, sentIA, sentHum, dirIA, dirHum, m.texto, req.usuario.usuario]);
+    }
+    if (sentimiento != null) await query(`UPDATE menciones SET sentimiento=$1, confianza=1, revisado=true WHERE id=$2`, [sentimiento, id]);
+    if (dirigido != null) await query(`UPDATE menciones SET dirigido=$1, dirigido_revisado=true WHERE id=$2`, [dirigido, id]);
     invalidarCache();
-    res.json({ ok: true, coincidio: rows[0].sentimiento === sentimiento });
+    res.json({ ok: true, coincidio: sentIA === sentHum, coincidioDirigido: dirHum == null ? null : dirIA === dirHum });
   }));
 }
