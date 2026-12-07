@@ -18,8 +18,12 @@ import { paginaPrincipal } from './paginas.js';
 import { revisarPalabrasGraves } from './avisos.js';
 import { cargarExclusiones, estaExcluido } from './privacidad.js';
 
-// Versión del análisis de IA (2 = con postura hacia EMETRA, sarcasmo y defensores)
-export const VERSION_ANALISIS = 2;
+// Versión del análisis de IA (2 = con postura hacia EMETRA, sarcasmo y defensores;
+// 3 = con el contexto de la publicación, a quién va dirigido y etiquetas: sugerencia, denuncia, alerta, consulta)
+export const VERSION_ANALISIS = 3;
+
+// Comentarios que hablan del podcast «Tráfico sin censura» o que se escribieron en una publicación del podcast
+const RE_PODCAST = `trafico\\s*sin\\s*censura`;
 
 const COLS = ['carga_id','autor','profile_id','username','red','fecha','likes','texto','permalink','sentimiento','confianza','zona','dolor',
   'followers','bio','ubicacion','verificado','es_ruido','analizado','clasificado_por','post_ref','plataforma_id','origen','pagina_id','de_la_pagina','parent_id'];
@@ -74,11 +78,15 @@ export async function guardarMenciones(registros, { cargaId = null, red, origen 
 // Analiza con IA los comentarios que aún no se analizan. Devuelve el resumen.
 export async function procesarPendientes({ limite = 500, fueraDeTope = false } = {}) {
   if (!(await hayApiKey())) return { analizados: 0, sinIA: true };
-  const { rows } = await query(`SELECT id, texto FROM menciones WHERE analizado=false AND COALESCE(clasificado_por,'') NOT IN ('en_lote','historial') ORDER BY id LIMIT $1`, [limite]);
+  const { rows } = await query(`SELECT m.id, m.texto, m.post_ref,
+      (SELECT p.texto FROM publicaciones p WHERE p.post_ref = m.post_ref AND p.texto <> '' LIMIT 1) AS post
+    FROM menciones m WHERE m.analizado=false AND COALESCE(m.clasificado_por,'') NOT IN ('en_lote','historial') ORDER BY m.id LIMIT $1`, [limite]);
   if (!rows.length) return { analizados: 0 };
+  // Los de la misma publicación juntos: así cada publicación va una sola vez como contexto
+  rows.sort((a, b) => String(a.post_ref || '~').localeCompare(String(b.post_ref || '~')) || a.id - b.id);
   let clas, pausado = false;
   try {
-    clas = await clasificarConIA(rows.map(r => r.texto), { fueraDeTope });
+    clas = await clasificarConIA(rows.map(r => ({ texto: r.texto, post: r.post })), { fueraDeTope });
   } catch (e) {
     if (!(e instanceof ErrorTope)) throw e;
     clas = e.parcial || []; pausado = true;
@@ -113,10 +121,14 @@ export async function aplicarClasificacion(id, c) {
        dolor=COALESCE($7, dolor), postura=$8, senalado=$9, sobre_agente=$10, es_peticion=$11, peticion=$12,
        zona=COALESCE($13, zona), colonia=$14, direccion=$15, lugar_texto=$16, municipio=$17, lugar_id=$18,
        sarcasmo=$19, defiende=$20, analisis_version=${VERSION_ANALISIS},
+       dirigido=CASE WHEN COALESCE(dirigido_revisado,false) THEN dirigido ELSE $22 END,
+       etiquetas=(SELECT ARRAY(SELECT DISTINCT unnest($23::text[] || CASE WHEN translate(lower(menciones.texto),'áéíóú','aeiou') ~ '${RE_PODCAST}'
+           OR EXISTS (SELECT 1 FROM publicaciones p WHERE p.post_ref = menciones.post_ref AND translate(lower(p.texto),'áéíóú','aeiou') ~ '${RE_PODCAST}')
+         THEN ARRAY['trafico_sin_censura'] ELSE ARRAY[]::text[] END))),
        analizado=true, clasificado_por='ia' WHERE id=$21`,
     [c.sentimiento, c.confianza, c.emocion, c.tema, c.intensidad, c.resumen, c.dolor, c.postura, c.senalado,
      c.sobre_agente, c.es_peticion, c.peticion, zonaCanonica(c.zona) || c.zona, c.colonia, c.direccion,
-     lugar?.texto || null, c.municipio, lugarId, c.sarcasmo, c.defiende, id]);
+     lugar?.texto || null, c.municipio, lugarId, c.sarcasmo, c.defiende, id, c.dirigido || null, c.etiquetas || []]);
   return true;
 }
 
@@ -134,8 +146,11 @@ export async function procesarTodoPendiente(opciones = {}) {
 // Qué es una "denuncia": una queja (comentario negativo ya analizado por la IA) que PIDE algo
 // concreto o da un LUGAR EXACTO (dirección, esquina/referencia o colonia). Una queja general
 // ("qué tráfico", "la PMT no sirve") no es denuncia: se ve en Opinión, pero nadie tiene que atenderla.
-export const COND_DENUNCIA = `m.sentimiento='negativo' AND COALESCE(m.es_ruido,false)=false AND NOT COALESCE(m.de_la_pagina,false)
-  AND m.clasificado_por='ia' AND (m.es_peticion IS TRUE OR m.direccion IS NOT NULL OR m.colonia IS NOT NULL OR m.lugar_id IS NOT NULL)`;
+// También es denuncia lo que la IA marca como tal (reporta un problema concreto causado por otros), aunque
+// el comentario no sea negativo hacia la PMT (ej. «cinco motos en la banqueta frente al Burger King»).
+export const COND_DENUNCIA = `COALESCE(m.es_ruido,false)=false AND NOT COALESCE(m.de_la_pagina,false) AND m.clasificado_por='ia'
+  AND ((m.sentimiento='negativo' AND (m.es_peticion IS TRUE OR m.direccion IS NOT NULL OR m.colonia IS NOT NULL OR m.lugar_id IS NOT NULL))
+    OR 'denuncia' = ANY(COALESCE(m.etiquetas, '{}')))`;
 
 const NOTA_AUTO = 'Descartada sola: no pide algo concreto ni da un lugar exacto';
 

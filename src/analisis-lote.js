@@ -4,15 +4,17 @@
 // cuesta la mitad y responde en minutos u horas. Siempre con un presupuesto aprobado por el
 // administrador, aparte del tope mensual. Los comentarios del día se siguen analizando al momento.
 import { query } from './db.js';
-import { LOTE, promptComentarios, interpretarRespuesta, hayApiKey } from './clasificador-ia.js';
+import { LOTE, promptComentarios, interpretarRespuesta, hayApiKey, LARGO_PUBLICACION } from './clasificador-ia.js';
 import { procesarPendientes } from './ingesta.js';
 import { aplicarClasificacion, sincronizarDenuncias, VERSION_ANALISIS } from './ingesta.js';
 import { lotesDisponibles, enviarLote, consultarLote, configuracion, precioDe } from './ia.js';
+import { obtenerJSON, guardar } from './ajustes.js';
 import { avisar } from './telegram.js';
 import { invalidarCache } from './util.js';
 
-const SALIDA_POR_PETICION = 2200;   // tokens de respuesta estimados por cada 20 comentarios (con margen)
+const SALIDA_POR_PETICION = 2600;   // tokens de respuesta estimados por cada 20 comentarios (con margen)
 const PETICIONES_POR_LOTE = 500;
+const MARGEN_REAL = 1.15;           // el costo real aprendido se usa con 15% de margen
 
 // Qué comentarios entran en cada tipo de trabajo
 const CONDICION = {
@@ -21,27 +23,62 @@ const CONDICION = {
 };
 const NOMBRE = { pendientes: 'Análisis del historial', reanalisis: 'Nuevo análisis de comentarios anteriores' };
 
+// ── Costo real aprendido ──
+// La estimación teórica se quedaba corta (se gastaba más de lo aprobado). Cada lote terminado
+// guarda lo que de verdad costó cada comentario con ese modelo, y las estimaciones usan el mayor
+// de los dos (el real con margen), así el presupuesto aprobado se respeta.
+export async function costoRealPorComentario() {
+  const { modelo } = await configuracion('clasificar');
+  const v = Number((await obtenerJSON('ia.costo_real_lote', {}))[modelo]);
+  return v > 0 ? v * MARGEN_REAL : null;
+}
+async function registrarCostoReal(costo, comentarios) {
+  if (!(costo > 0) || !(comentarios > 0)) return;
+  const { modelo } = await configuracion('clasificar');
+  const todos = await obtenerJSON('ia.costo_real_lote', {});
+  const nuevo = costo / comentarios;
+  todos[modelo] = todos[modelo] > 0 ? todos[modelo] * 0.5 + nuevo * 0.5 : nuevo;
+  await guardar('ia.costo_real_lote', JSON.stringify(todos));
+}
+
 // Costo de una petición según el largo REAL de su texto (no un promedio fijo)
 async function tarifa(conDescuento) {
   const { modelo } = await configuracion('clasificar');
   const [pin, pout] = await precioDe(modelo);
   const base = (await promptComentarios([])).length;
   const factor = conDescuento ? 0.5 : 1;
-  return (caracteresComentarios) => ((base + caracteresComentarios) / 3.5 * pin + SALIDA_POR_PETICION * pout) / 1e6 * factor;
+  const real = conDescuento ? await costoRealPorComentario() : null;
+  const teorico = (caracteres) => ((base + caracteres) / 3.5 * pin + SALIDA_POR_PETICION * pout) / 1e6 * factor;
+  // (caracteres del grupo, cuántos comentarios trae)
+  return (caracteres, comentarios = LOTE) => Math.max(teorico(caracteres), real ? real * comentarios : 0);
 }
-// Cada comentario entra al prompt con su número y hasta 400 caracteres
-const largoEnPrompt = (t) => Math.min(400, String(t || '').replace(/\s+/g, ' ').length) + 5;
+// Cada comentario entra al prompt con su número y hasta 400 caracteres; cada publicación distinta, una vez
+const largoEnPrompt = (t) => Math.min(400, String(t || '').replace(/\s+/g, ' ').length) + 10;
+const largoGrupo = (grupo) => grupo.reduce((s, g) => s + largoEnPrompt(g.texto), 0)
+  + [...new Set(grupo.filter(g => g.post).map(g => g.post))].reduce((s, p) => s + Math.min(LARGO_PUBLICACION, p.length) + 10, 0);
+
+// Comentarios de un trabajo, con el texto de su publicación (para dar contexto a la IA). Van agrupados
+// por publicación (las más recientes primero) para que cada publicación se mande una sola vez.
+const SELECT_CON_PUBLICACION = (condicion) => `SELECT m.id, m.texto,
+    (SELECT p.texto FROM publicaciones p WHERE p.post_ref = m.post_ref AND p.texto <> '' LIMIT 1) AS post
+  FROM menciones m WHERE ${condicion}
+  ORDER BY MAX(m.fecha) OVER (PARTITION BY m.post_ref) DESC NULLS LAST, m.post_ref NULLS LAST, m.id`;
 
 export async function estimarAnalisis(alcance) {
   if (!CONDICION[alcance]) throw new Error('Tipo de análisis desconocido.');
-  const { rows: [r] } = await query(`SELECT COUNT(*)::int AS n, COALESCE(SUM(LEAST(400, length(texto)) + 5), 0)::bigint AS caracteres FROM menciones WHERE ${CONDICION[alcance]}`);
+  const { rows: [r] } = await query(`SELECT COUNT(*)::int AS n, COALESCE(SUM(LEAST(400, length(texto)) + 10), 0)::bigint AS caracteres,
+      COUNT(DISTINCT post_ref)::int AS publicaciones FROM menciones WHERE ${CONDICION[alcance]}`);
   const conDescuento = await lotesDisponibles();
   const peticiones = Math.ceil(r.n / LOTE);
   const costoDe = await tarifa(conDescuento);
-  // costo = peticiones × (prompt base + salida) + el texto real de todos los comentarios
-  const costo = peticiones ? peticiones * costoDe(0) + (costoDe(Number(r.caracteres)) - costoDe(0)) : 0;
+  const caracteres = Number(r.caracteres) + r.publicaciones * (LARGO_PUBLICACION + 10);
+  // costo = peticiones × (prompt base + salida) + el texto real de comentarios y publicaciones
+  const teorico = peticiones ? peticiones * costoDe(0, 0) + (costoDe(caracteres, 0) - costoDe(0, 0)) : 0;
+  const real = conDescuento ? await costoRealPorComentario() : null;
+  const costo = Math.max(teorico, real ? real * r.n : 0);
   const corriendo = await trabajoEnCurso(alcance);
-  return { alcance, nombre: NOMBRE[alcance], comentarios: r.n, costoEstimado: Math.round(costo * 100) / 100, conDescuento, enCurso: corriendo ? corriendo.datos : null };
+  return { alcance, nombre: NOMBRE[alcance], comentarios: r.n, costoEstimado: Math.round(costo * 100) / 100, conDescuento,
+    conCostoReal: !!real, enCurso: corriendo ? corriendo.datos : null };
 }
 
 // ¿Ya hay un análisis en lote de este tipo corriendo? (para no mandar ni cobrar lo mismo dos veces)
@@ -56,12 +93,15 @@ async function actualizar(id, cambios, estado) {
 }
 
 // Arranca un trabajo. Devuelve el id del trabajo.
-export async function iniciarAnalisis({ alcance, presupuesto, usuario, pagina = null }) {
+export async function iniciarAnalisis({ alcance, presupuesto, usuario, pagina = null, importacion = null }) {
   if (!(await hayApiKey())) throw new Error('No hay IA configurada (Ajustes → APIs e IA).');
   if (!CONDICION[alcance]) throw new Error('Tipo de análisis desconocido.');
-  if (await trabajoEnCurso(alcance)) throw new Error('Ya hay un análisis en lote de este tipo en curso. Espera a que termine (te avisa por Telegram) antes de lanzar otro.');
+  // Los pendientes que ya van en un lote quedan apartados ('en_lote'), así que otro lote de pendientes
+  // no los cobra dos veces y puede correr a la vez (por ejemplo, dos importaciones seguidas).
+  // El reanálisis no aparta nada: ese sí debe esperar a que termine el anterior.
+  if (alcance === 'reanalisis' && await trabajoEnCurso(alcance)) throw new Error('Ya hay un análisis en lote de este tipo en curso. Espera a que termine (te avisa por Telegram) antes de lanzar otro.');
   const { rows: [t] } = await query(`INSERT INTO trabajos (tipo, estado, datos, creado_por) VALUES ('analisis_lote','corriendo',$1,$2) RETURNING id`,
-    [JSON.stringify({ alcance, nombre: NOMBRE[alcance], presupuesto, pagina, enviados: 0, aplicados: 0, gastado: 0, fase: 'preparando', inicio: new Date().toISOString() }), usuario]);
+    [JSON.stringify({ alcance, nombre: NOMBRE[alcance], presupuesto, pagina, importacion, enviados: 0, aplicados: 0, gastado: 0, fase: 'preparando', inicio: new Date().toISOString() }), usuario]);
 
   // Sin Claude no hay lotes: se analiza con la llamada normal, deteniéndose al llegar al presupuesto aprobado
   if (!(await lotesDisponibles())) {
@@ -78,12 +118,12 @@ export async function iniciarAnalisis({ alcance, presupuesto, usuario, pagina = 
   // Se toman los comentarios (los más recientes primero) mientras el costo estimado con su largo real
   // quepa en el presupuesto aprobado.
   const costoDe = await tarifa(true);
-  const { rows: todos } = await query(`SELECT id, texto FROM menciones WHERE ${CONDICION[alcance]} ORDER BY fecha DESC NULLS LAST, id`);
+  const { rows: todos } = await query(SELECT_CON_PUBLICACION(CONDICION[alcance]));
   const grupos = [];
   let estimado = 0;
   for (let j = 0; j < todos.length; j += LOTE) {
     const grupo = todos.slice(j, j + LOTE);
-    const c = costoDe(grupo.reduce((s, g) => s + largoEnPrompt(g.texto), 0));
+    const c = costoDe(largoGrupo(grupo), grupo.length);
     if (estimado + c > presupuesto) break;
     estimado += c; grupos.push(grupo);
   }
@@ -108,7 +148,7 @@ export async function iniciarAnalisis({ alcance, presupuesto, usuario, pagina = 
       const tramo = grupos.slice(i, i + porLote);
       const peticiones = [];
       for (let j = 0; j < tramo.length; j++) {
-        peticiones.push({ id: `t${t.id}-${i + j}`, prompt: await promptComentarios(tramo[j].map(g => g.texto)), maxTokens: 3500, ids: tramo[j].map(g => g.id) });
+        peticiones.push({ id: `t${t.id}-${i + j}`, prompt: await promptComentarios(tramo[j].map(g => ({ texto: g.texto, post: g.post }))), maxTokens: 4000, ids: tramo[j].map(g => g.id) });
       }
       const idLote = await enviarLote('clasificar', peticiones);
       for (const p of peticiones) await query(`INSERT INTO lotes_ia (trabajo_id, lote, custom_id, ids) VALUES ($1,$2,$3,$4)`, [t.id, idLote, p.id, p.ids]);
@@ -177,6 +217,8 @@ export async function revisarLotes() {
         await query(`UPDATE lotes_ia SET estado=$1 WHERE id=$2`, [clas ? 'aplicado' : 'fallido', p.id]);
       }
       aplicados += enEste;
+      // Lo que de verdad costó cada comentario: sirve para que la próxima estimación no se quede corta
+      try { await registrarCostoReal(r.costo, peticiones.reduce((s, p) => s + p.ids.length, 0)); } catch (e) { console.error('[LOTES] costo real:', e.message); }
       const { rows: [tr] } = await query(`SELECT datos FROM trabajos WHERE id=$1`, [l.trabajo]);
       const d = tr?.datos || {};
       await actualizar(l.trabajo, { aplicados: (d.aplicados || 0) + enEste, gastado: Math.round(((d.gastado || 0) + r.costo) * 100) / 100 });

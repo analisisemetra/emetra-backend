@@ -68,6 +68,7 @@ export const DEFINICION = {
   'avisos.pico_minimo':      { secreto: false, defecto: '5' },   // mínimo de quejas en 24 h
   'avisos.palabras':         { secreto: false, defecto: 'atropellado, muerto, fallecido, golpeó, agredió, video, soborno, mordida' },
   'medios.categorias':       { secreto: false, defecto: '' },    // categorías de noticias (vacío = las de fábrica)
+  'ia.costo_real_lote':      { secreto: false, defecto: '{}' },  // {"modelo": costo real por comentario en lote}, se aprende solo
 };
 
 // Las que el administrador puede escribir desde el panel

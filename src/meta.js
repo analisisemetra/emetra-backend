@@ -15,7 +15,8 @@ import { avisar, esc } from './telegram.js';
 import { configuracion, lotesDisponibles, precioDe } from './ia.js';
 import { invalidarCache } from './util.js';
 import { fechaGT } from './zona-horaria.js';
-import { iniciarAnalisis } from './analisis-lote.js';
+import { iniciarAnalisis, costoRealPorComentario } from './analisis-lote.js';
+import { promptComentarios, LOTE } from './clasificador-ia.js';
 import { listarPaginas, paginaPrincipal, paginasConectadas, tokenDe, guardarToken, actualizarPagina, olvidarPaginas } from './paginas.js';
 import { publicacionesPorActualizar, guardarEstadisticas, guardarSeguidores, guardarMovimiento, diasGT } from './redes.js';
 
@@ -28,18 +29,36 @@ async function base() { return `${process.env.EMETRA_GRAPH_BASE_URL || 'https://
 
 class ErrorMeta extends Error {}
 
+function errorDe(d) {
+  const e = new ErrorMeta(`Meta: ${d.error.message}`);
+  e.codigo = d.error.code; e.subcodigo = d.error.error_subcode;
+  return e;
+}
+const espera = (ms) => new Promise(r => setTimeout(r, ms));
+// Meta pide pedir menos datos de una vez (código 1 o el mensaje «reduce the amount of data»)
+const pideMenos = (e) => e instanceof ErrorMeta && (e.codigo === 1 || /reduce the amount of data/i.test(e.message));
+// Límite de llamadas o falla pasajera de Meta: conviene esperar y reintentar
+const esPasajero = (e) => e instanceof ErrorMeta && [2, 4, 17, 32, 613].includes(e.codigo);
+// El token ya no sirve: no tiene caso seguir con otras publicaciones
+export const esTokenPerdido = (e) => e instanceof ErrorMeta && (e.codigo === 190 || e.codigo === 102);
+
+// Pide una dirección completa a Meta; si es una falla pasajera, espera y reintenta (hasta 3 veces)
+async function gurl(url) {
+  for (let intento = 0; ; intento++) {
+    const r = await fetch(url);
+    const d = await r.json().catch(() => ({}));
+    if (!d.error) return d;
+    const e = errorDe(d);
+    if (!esPasajero(e) || intento >= 3) throw e;
+    await espera(e.codigo === 2 ? 5000 : 60000);
+  }
+}
+
 async function gget(ruta, params = {}, token) {
   const url = new URL((await base()) + ruta);
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) url.searchParams.set(k, v);
   url.searchParams.set('access_token', token);
-  const r = await fetch(url);
-  const d = await r.json().catch(() => ({}));
-  if (d.error) {
-    const e = new ErrorMeta(`Meta: ${d.error.message}`);
-    e.codigo = d.error.code; e.subcodigo = d.error.error_subcode;
-    throw e;
-  }
-  return d;
+  return gurl(url.toString());
 }
 async function gpost(ruta, params = {}, token) {
   const body = new URLSearchParams({ ...params, access_token: token });
@@ -48,18 +67,46 @@ async function gpost(ruta, params = {}, token) {
   if (d.error) throw new ErrorMeta(`Meta: ${d.error.message}`);
   return d;
 }
-// Recorre todas las páginas de resultados (con tope de seguridad)
+// Recorre todas las páginas de resultados (con tope de seguridad).
+// Si Meta pide pedir menos datos, se vuelve a pedir la misma página con la mitad de resultados (hasta 5).
 async function gtodos(ruta, params, token, maximo = 5000) {
   const out = [];
-  let d = await gget(ruta, params, token);
-  while (true) {
+  let limite = Number(params.limit) || 25;
+  const primera = new URL((await base()) + ruta);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) primera.searchParams.set(k, v);
+  primera.searchParams.set('access_token', token);
+  let url = primera.toString();
+  while (url) {
+    let d;
+    for (;;) {
+      try { d = await gurl(url); break; }
+      catch (e) {
+        if (!pideMenos(e) || limite <= 5) throw e;
+        limite = Math.max(5, Math.floor(limite / 2));
+        const u = new URL(url); u.searchParams.set('limit', String(limite)); url = u.toString();
+      }
+    }
     out.push(...(d.data || []));
     if (out.length >= maximo || !d.paging?.next) break;
-    const r = await fetch(d.paging.next);
-    d = await r.json();
-    if (d.error) throw new ErrorMeta(`Meta: ${d.error.message}`);
+    const sig = new URL(d.paging.next); sig.searchParams.set('limit', String(limite)); url = sig.toString();
   }
   return out.slice(0, maximo);
+}
+
+// Cuenta las publicaciones que Meta no deja leer (compartidas de otra página, colaboraciones, borradas…).
+// Se saltan y se sigue con las demás; si fallan muchas seguidas, el problema es la conexión y se detiene.
+function contadorSaltadas(maxSeguidas = 25) {
+  const lista = [];
+  let seguidas = 0;
+  return {
+    lista,
+    ok() { seguidas = 0; },
+    saltar(ref, e) {
+      if (esTokenPerdido(e)) throw e;
+      lista.push({ ref, error: String(e.message || e).slice(0, 200) });
+      if (++seguidas >= maxSeguidas) throw new ErrorMeta(`Meta negó ${seguidas} publicaciones seguidas. Último error: ${e.message}`);
+    },
+  };
 }
 
 // Si Meta dice que el token de una página ya no sirve, se marca y se avisa por Telegram (una vez)
@@ -400,32 +447,47 @@ export async function sincronizar({ dias = 14, rapida = false } = {}) {
   return { posts, nuevos, analizados: a.analizados, pausado: a.pausado, paginas: detalle, errores };
 }
 
+// Guarda una publicación de Facebook y sus comentarios. Devuelve cuántos comentarios nuevos entraron.
+async function procesarPostFB(p, c, reservar = false) {
+  await guardarPost({ ref: 'fb:' + p.id, red: 'Facebook', texto: p.message, fechaHora: p.created_time, enlace: p.permalink_url,
+    likes: p.reactions?.summary?.total_count, comentarios: p.comments?.summary?.total_count, compartidos: p.shares?.count, alcance: null }, c);
+  return (p.comments?.summary?.total_count || 0) > 0 ? importarComentariosFB(p, c, reservar) : 0;
+}
+async function procesarMediaIG(m, c, reservar = false) {
+  await guardarPost({ ref: 'ig:' + m.id, red: 'Instagram', texto: m.caption, fechaHora: m.timestamp, enlace: m.permalink,
+    likes: m.like_count, comentarios: m.comments_count, compartidos: 0, alcance: null }, c);
+  return (m.comments_count || 0) > 0 ? importarComentariosIG(m, c, reservar) : 0;
+}
+
 async function sincronizarPagina(c, dias, rapida = false) {
   const desde = new Date(Date.now() - dias * 86400000).toISOString();
   let posts = 0, nuevos = 0;
+  const s = contadorSaltadas();
   for (const p of await postsFacebook({ desde, maximo: 500 }, c)) {
-    await guardarPost({ ref: 'fb:' + p.id, red: 'Facebook', texto: p.message, fechaHora: p.created_time, enlace: p.permalink_url,
-      likes: p.reactions?.summary?.total_count, comentarios: p.comments?.summary?.total_count, compartidos: p.shares?.count, alcance: null }, c);
-    posts++;
-    if ((p.comments?.summary?.total_count || 0) > 0) nuevos += await importarComentariosFB(p, c);
+    try { nuevos += await procesarPostFB(p, c); posts++; s.ok(); } catch (e) { s.saltar('fb:' + p.id, e); }
   }
   for (const m of await mediaInstagram({ desde, maximo: 300 }, c)) {
-    await guardarPost({ ref: 'ig:' + m.id, red: 'Instagram', texto: m.caption, fechaHora: m.timestamp, enlace: m.permalink,
-      likes: m.like_count, comentarios: m.comments_count, compartidos: 0, alcance: null }, c);
-    posts++;
-    if ((m.comments_count || 0) > 0) nuevos += await importarComentariosIG(m, c);
+    try { nuevos += await procesarMediaIG(m, c); posts++; s.ok(); } catch (e) { s.saltar('ig:' + m.id, e); }
   }
+  if (s.lista.length) console.warn(`[META] ${c.pagina.nombre}: se saltaron ${s.lista.length} publicaciones que Meta no deja leer (${s.lista[0].error})`);
   // La revisión completa (cada hora) también trae visualizaciones y seguidores; la rápida (cada 15 min) no
   let estadisticas = 0;
   if (!rapida) { estadisticas = await actualizarEstadisticas(c); await fotoSeguidores(c); }
-  return { posts, nuevos, estadisticas };
+  return { posts, nuevos, estadisticas, saltadas: s.lista.length };
 }
 
 // ── 5. Historial desde una fecha: primero se estima, luego se aprueba ──
 async function costoPorComentario() {
   const { modelo } = await configuracion('clasificar');
   const [pin, pout] = await precioDe(modelo);
-  return (110 * pin + 75 * pout) / 1e6 * ((await lotesDisponibles()) ? 0.5 : 1); // ~110 tokens de entrada y ~75 de salida por comentario; mitad de precio en lote
+  const lote = await lotesDisponibles();
+  // Entrada: su parte de las instrucciones (que van una vez por cada 20) + el comentario + su parte de la publicación.
+  // Salida: ~130 tokens por comentario. En lote, mitad de precio.
+  const entrada = (await promptComentarios([])).length / 3.5 / LOTE + 50;
+  const teorico = (entrada * pin + 130 * pout) / 1e6 * (lote ? 0.5 : 1);
+  // Si ya hubo análisis en lote, se usa lo que de verdad costó (con margen), si es mayor
+  const real = lote ? await costoRealPorComentario() : null;
+  return Math.max(teorico, real || 0);
 }
 
 export async function estimarHistorial(desde, paginaId) {
@@ -459,33 +521,44 @@ async function actualizarTrabajo(id, cambios, estado) {
 
 async function correrHistorial(id, desde, presupuesto, c) {
   trabajoCorriendo = true;
+  let posts = 0, comentarios = 0, detenido = null;
+  const s = contadorSaltadas();
+  const avance = () => ({ posts, comentarios, saltadas: s.lista.length, ejemplosSaltadas: s.lista.slice(-5) });
   try {
-    let posts = 0, comentarios = 0;
-    for (const p of await postsFacebook({ desde, maximo: 5000 }, c)) {
-      await guardarPost({ ref: 'fb:' + p.id, red: 'Facebook', texto: p.message, fechaHora: p.created_time, enlace: p.permalink_url,
-        likes: p.reactions?.summary?.total_count, comentarios: p.comments?.summary?.total_count, compartidos: p.shares?.count, alcance: null }, c);
-      if ((p.comments?.summary?.total_count || 0) > 0) comentarios += await importarComentariosFB(p, c, true);
-      if (++posts % 20 === 0) await actualizarTrabajo(id, { posts, comentarios });
-    }
-    for (const m of await mediaInstagram({ desde, maximo: 3000 }, c)) {
-      await guardarPost({ ref: 'ig:' + m.id, red: 'Instagram', texto: m.caption, fechaHora: m.timestamp, enlace: m.permalink,
-        likes: m.like_count, comentarios: m.comments_count, compartidos: 0, alcance: null }, c);
-      if ((m.comments_count || 0) > 0) comentarios += await importarComentariosIG(m, c, true);
-      if (++posts % 20 === 0) await actualizarTrabajo(id, { posts, comentarios });
-    }
-    await actualizarTrabajo(id, { posts, comentarios, fase: 'analizando' });
-    await analizarPostsPendientes(500);
-    // El análisis de lo importado va en lote con descuento, dentro del presupuesto aprobado
+    // 1. Importar. Una publicación que Meta no deja leer se salta; solo se detiene si se pierde la
+    //    conexión o si fallan muchas seguidas. Aun así, lo que ya entró se analiza (paso 2).
+    try {
+      for (const p of await postsFacebook({ desde, maximo: 5000 }, c)) {
+        try { comentarios += await procesarPostFB(p, c, true); s.ok(); } catch (e) { s.saltar('fb:' + p.id, e); }
+        if (++posts % 20 === 0) await actualizarTrabajo(id, avance());
+      }
+      for (const m of await mediaInstagram({ desde, maximo: 3000 }, c)) {
+        try { comentarios += await procesarMediaIG(m, c, true); s.ok(); } catch (e) { s.saltar('ig:' + m.id, e); }
+        if (++posts % 20 === 0) await actualizarTrabajo(id, avance());
+      }
+    } catch (e) { detenido = e; }
+    await actualizarTrabajo(id, { ...avance(), fase: 'analizando' });
+    try { await analizarPostsPendientes(500); } catch (e) { console.error('[HISTORIAL] publicaciones:', e.message); }
+
+    // 2. El análisis de lo importado va en lote con descuento, dentro del presupuesto aprobado
     let loteId = null;
-    try { loteId = await iniciarAnalisis({ alcance: 'pendientes', presupuesto, usuario: 'historial', pagina: c.pagina.nombre }); }
+    try { loteId = await iniciarAnalisis({ alcance: 'pendientes', presupuesto, usuario: 'historial', pagina: c.pagina.nombre, importacion: id }); }
     catch (e) {
       await actualizarTrabajo(id, { aviso: e.message });
       await query(`UPDATE menciones SET clasificado_por='basico' WHERE clasificado_por='historial'`); // vuelve a la cola normal
     }
     await actualizarPagina(c.pagina.id, { ultima_sync: new Date() });
-    await actualizarTrabajo(id, { fase: 'terminado', analisis: loteId }, 'terminado');
-    await avisar(`✅ <b>EMETRA Analítica</b>\nTerminó la importación del historial de Facebook e Instagram de ${esc(c.pagina.nombre)}: ${posts} publicaciones y ${comentarios} comentarios nuevos. El análisis con IA sigue en lote (con descuento) y avisará al terminar.`, 'gasto');
     invalidarCache();
+    const saltadas = s.lista.length ? ` Se saltaron ${s.lista.length} publicaciones que Meta no deja leer.` : '';
+    if (detenido) {
+      await query(`UPDATE trabajos SET estado='error', error=$1, datos = datos || $2::jsonb, actualizado_en=now() WHERE id=$3`,
+        [detenido.message, JSON.stringify({ fase: 'detenido', analisis: loteId }), id]);
+      await manejarErrorToken(detenido, c.pagina);
+      await avisar(`⚠️ <b>EMETRA Analítica</b>\nLa importación del historial de ${esc(c.pagina.nombre)} se detuvo: ${esc(detenido.message)}\nAlcanzaron a entrar ${posts} publicaciones y ${comentarios} comentarios nuevos${loteId ? ', que ya se están analizando' : ''}.${saltadas}`, 'fallas');
+      return;
+    }
+    await actualizarTrabajo(id, { fase: 'terminado', analisis: loteId }, 'terminado');
+    await avisar(`✅ <b>EMETRA Analítica</b>\nTerminó la importación del historial de Facebook e Instagram de ${esc(c.pagina.nombre)}: ${posts} publicaciones y ${comentarios} comentarios nuevos.${saltadas} El análisis con IA sigue en lote (con descuento) y avisará al terminar.`, 'gasto');
   } finally { trabajoCorriendo = false; }
 }
 

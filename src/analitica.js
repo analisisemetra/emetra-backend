@@ -183,8 +183,21 @@ export async function ciudadania(dias, ocultas = []) {
   const { rows: [def] } = await query(`SELECT COUNT(*)::int AS n FROM menciones WHERE ${f} AND defiende=true`);
   const ejemplosDefensa = (await query(`SELECT id, texto, autor, red, fecha, permalink, sentimiento FROM menciones WHERE ${f} AND defiende=true ORDER BY fecha DESC NULLS LAST LIMIT 8`)).rows;
 
+  // ¿A quién va dirigido? Sentimiento por separado de EMETRA, la PMT y Héctor Flores (y de lo que no es de ellos)
+  const dirigidos = (await query(`SELECT dirigido, COUNT(*)::int AS total,
+      SUM(CASE WHEN sentimiento='positivo' THEN 1 ELSE 0 END)::int AS positivos,
+      SUM(CASE WHEN sentimiento='negativo' THEN 1 ELSE 0 END)::int AS negativos,
+      SUM(CASE WHEN municipio IS NOT NULL THEN 1 ELSE 0 END)::int AS fuera
+    FROM menciones WHERE ${f} AND dirigido IS NOT NULL GROUP BY 1`)).rows;
+  const porDirigido = ORDEN_DIRIGIDOS
+    .filter(k => !(k === 'hector_flores' && mencionaOculta('Héctor Flores', ocultas)))
+    .map(k => { const r = dirigidos.find(x => x.dirigido === k) || { total: 0, positivos: 0, negativos: 0, fuera: 0 };
+      const o = r.positivos + r.negativos;
+      return { clave: k, nombre: NOMBRE_DIRIGIDO[k], total: r.total, positivos: r.positivos, negativos: r.negativos, neutros: r.total - o,
+        pctPositivo: pct(r.positivos, r.total), pctNegativo: pct(r.negativos, r.total), aceptacion: o >= 5 ? pct(r.positivos, o) : null, fueraCapital: r.fuera }; });
+
   return { dias, culpables, enojo: { promedio: enojoTotal.promedio, negativos: enojoTotal.n, fuertes: enojoTotal.fuertes, porSemana: enojo },
-    emociones: { total: emocionesTotal, porSemana: emocionesSemana }, concentracion, molestia,
+    emociones: { total: emocionesTotal, porSemana: emocionesSemana }, concentracion, molestia, porDirigido,
     defensores: { comentarios: def.n, cuentas: defensores.map(d => ({ autor: d.autor, red: d.red, n: d.n })), ejemplos: filtrarPorTexto(ejemplosDefensa, 'texto', ocultas) },
     peticiones: { porZona: peticionesZona, frecuentes: peticionesAgrup, recientes: filtrarPorTexto(peticiones, 'texto', ocultas).slice(0, 20) } };
 }
@@ -300,6 +313,12 @@ export async function dolores(dias) {
 }
 
 // Filtros de comentarios reutilizables (buscador, exportar, ficha de colonia)
+// A quién va dirigido un comentario (análisis versión 3)
+export const ORDEN_DIRIGIDOS = ['emetra', 'pmt', 'hector_flores', 'municipalidad', 'gobierno', 'pnc', 'otra_entidad', 'ciudadanos', 'ninguno'];
+export const NOMBRE_DIRIGIDO = { emetra: 'EMETRA', pmt: 'PMT', hector_flores: 'Héctor Flores', municipalidad: 'Municipalidad', gobierno: 'Gobierno central',
+  pnc: 'PNC', otra_entidad: 'Otras entidades', ciudadanos: 'Otros conductores y vecinos', ninguno: 'A nadie en particular' };
+export const ETIQUETAS = { sugerencia: 'Sugerencia', denuncia: 'Denuncia', alerta: 'Alerta o riesgo', consulta: 'Consulta', trafico_sin_censura: 'Tráfico sin censura' };
+
 export function filtroComentarios(q, params) {
   const conds = [SIN_RUIDO, condFecha(q.dias ? parseInt(q.dias) : null)];
   if (q.texto) { params.push(`%${String(q.texto).slice(0, 100)}%`); conds.push(`(texto ILIKE $${params.length} OR autor ILIKE $${params.length} OR resumen ILIKE $${params.length})`); }
@@ -314,6 +333,10 @@ export function filtroComentarios(q, params) {
   if (q.peticion === '1') conds.push('es_peticion = true');
   if (q.agente === '1') conds.push('sobre_agente = true');
   if (q.post) { params.push(q.post); conds.push(`post_ref = $${params.length}`); }
+  if (q.dirigido && ORDEN_DIRIGIDOS.includes(q.dirigido)) { params.push(q.dirigido); conds.push(`dirigido = $${params.length}`); }
+  if (q.etiqueta && ETIQUETAS[q.etiqueta]) { params.push(q.etiqueta); conds.push(`$${params.length} = ANY(COALESCE(etiquetas,'{}'))`); }
+  if (q.fuera === '1') conds.push('municipio IS NOT NULL');
+  if (q.fuera === '0') conds.push('municipio IS NULL');
   if (q.chapa) { params.push(String(q.chapa)); conds.push(`post_ref IN (SELECT post_ref FROM publicaciones WHERE $${params.length} = ANY(chapas) AND post_ref IS NOT NULL)`); }
   return unir(...conds);
 }

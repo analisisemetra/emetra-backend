@@ -20,7 +20,8 @@ export function libroExcel(hojas) {
 
 const COLS_MENCIONES = `id, red, origen, fecha, autor, username, profile_id, texto, permalink, post_ref, likes, sentimiento, confianza, emocion,
   tema_ia AS tema, intensidad, resumen, dolor, postura, senalado AS a_quien_culpa, sobre_agente, es_peticion, peticion,
-  zona, colonia, direccion, lugar_texto, municipio, lat, lng, es_ruido, revisado, followers, verificado, ubicacion, oculto, creado_en`;
+  zona, colonia, direccion, lugar_texto, municipio, lat, lng, es_ruido, revisado, followers, verificado, ubicacion, oculto, creado_en,
+  dirigido AS dirigido_a, array_to_string(etiquetas, ', ') AS etiquetas, analisis_version`;
 
 // Respaldo completo de la base. redes: lista opcional para respaldar solo esas redes.
 export async function respaldoCompleto({ redes = null } = {}) {

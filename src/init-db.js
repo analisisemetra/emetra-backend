@@ -409,6 +409,17 @@ CREATE TABLE IF NOT EXISTS seguidores (
   UNIQUE (pagina_id, red, fecha)
 );
 
+-- ───────── Análisis versión 3: a quién va dirigido y etiquetas ─────────
+ALTER TABLE menciones ADD COLUMN IF NOT EXISTS dirigido TEXT;                 -- emetra | pmt | hector_flores | municipalidad | gobierno | pnc | otra_entidad | ciudadanos | ninguno
+ALTER TABLE menciones ADD COLUMN IF NOT EXISTS dirigido_revisado BOOLEAN DEFAULT false;  -- una persona lo corrigió: la IA ya no lo cambia
+ALTER TABLE menciones ADD COLUMN IF NOT EXISTS etiquetas TEXT[];              -- sugerencia | denuncia | alerta | consulta | trafico_sin_censura
+ALTER TABLE revision_ia ADD COLUMN IF NOT EXISTS dirigido_ia TEXT;
+ALTER TABLE revision_ia ADD COLUMN IF NOT EXISTS dirigido_humano TEXT;
+ALTER TABLE revision_ia ADD COLUMN IF NOT EXISTS actualizado_en TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_menciones_dirigido ON menciones(dirigido);
+CREATE INDEX IF NOT EXISTS idx_menciones_etiquetas ON menciones USING GIN (etiquetas);
+CREATE INDEX IF NOT EXISTS idx_revision_mencion ON revision_ia(mencion_id);
+
 -- ───────── Índices para que el tablero siga rápido con muchos datos ─────────
 CREATE INDEX IF NOT EXISTS idx_menciones_carga ON menciones(carga_id);
 CREATE INDEX IF NOT EXISTS idx_menciones_sent ON menciones(sentimiento);
@@ -477,6 +488,12 @@ const PROYECTOS_BASE = [
   ['Educación vial', 'educacion vial, cultura vial, charla vial, charlas viales, educador vial, educadores viales'],
 ];
 async function asegurarProyectosBase() {
+  // Diciembre 2026: el Bulevar Liberación se mide como un proyecto más (solo se agrega si no existe)
+  await migracionUnica('proyectos_base_v2_liberacion', async () => {
+    const { rows } = await pool.query(`SELECT id FROM proyectos WHERE translate(lower(nombre),'áéíóúü','aeiouu') LIKE '%liberacion%'`);
+    if (!rows.length) await pool.query(`INSERT INTO proyectos (nombre, keywords) VALUES ($1,$2)`,
+      ['Bulevar Liberación', 'bulevar liberacion, boulevard liberacion, blvd liberacion, bulevar de la liberacion, boulevard de la liberacion, paso a desnivel liberacion']);
+  });
   await migracionUnica('proyectos_base_v1', async () => {
     for (const [nombre, keywords] of PROYECTOS_BASE) {
       const clave = nombre.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
