@@ -4,7 +4,7 @@ import { requiereLogin, requiereAcuerdo, requiereAdmin } from '../auth.js';
 import { auditar, ruta, cacheGet, cacheSet, SIN_RUIDO } from '../util.js';
 import { leerDias, condFecha } from '../filtros.js';
 import { panorama, comparativo, riesgo, dolores, ciudadania, emergentes } from '../analitica.js';
-import { generarResumenEjecutivo, hayApiKey } from '../resumen-ejecutivo.js';
+import { generarResumenEjecutivo, guardarResumen, hayApiKey } from '../resumen-ejecutivo.js';
 import { entidadesOcultas, veTodo } from '../visibilidad.js';
 import { ambienteMedios, sentimientoNoticias, condFuentesVisibles } from '../clasificador-medios.js';
 import { analizarAmenazas } from '../amenazas.js';
@@ -93,8 +93,7 @@ export default function (app) {
     const dias = leerDias(req) || parseInt(req.body?.dias) || 7;
     const r = await generarResumenEjecutivo(dias);
     if (!r.vacio) {
-      await query(`INSERT INTO resumen_ejecutivo (contenido) VALUES ($1)`, [JSON.stringify(r)]);
-      await query(`DELETE FROM resumen_ejecutivo WHERE id NOT IN (SELECT id FROM resumen_ejecutivo ORDER BY generado_en DESC LIMIT 20)`);
+      await guardarResumen(r);
       await auditar('[RESUMEN]', `${req.usuario.usuario} generó resumen ejecutivo (${dias} días)`, req.usuario.usuario);
     }
     res.json(r);
