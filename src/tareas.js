@@ -12,6 +12,7 @@ import { listarPaginas } from './paginas.js';
 import { query } from './db.js';
 import { leerTodasLasAlertas } from './leer-alertas.js';
 import { clasificarAlertasPendientes } from './clasificador-medios.js';
+import { resumenAlDia } from './resumen-ejecutivo.js';
 import { evaluarCrisis } from './alertas-crisis.js';
 import { sincronizar as sincronizarMeta } from './meta.js';
 import { sincronizarThreads } from './threads.js';
@@ -88,6 +89,8 @@ export async function tareaHoraria() {
     const cr = await paso('CRISIS', () => soloPrincipal(() => evaluarCrisis(false)));
     if (cr?.generada) console.log('[CRISIS] Nueva alerta:', cr.alerta.titulo);
     await paso('PICOS ZONA', () => soloPrincipal(revisarPicosZona));
+    // El resumen ejecutivo se renueva solo una vez al día (de la página principal, últimos 7 días)
+    await paso('RESUMEN EJECUTIVO', () => soloPrincipal(() => resumenAlDia()));
     invalidarCache();
   } finally { horariaCorriendo = false; }
 }
@@ -178,6 +181,7 @@ export async function tareasDeArranque() {
   await paso('RUIDO', async () => { for (let i = 0; i < 20; i++) { const r = await marcarRuidoHistorico(); if (!r.revisados) break; } });
   await paso('DENUNCIAS', sincronizarDenuncias);
   await paso('MEDIOS', clasificarAlertasPendientes);
+  await paso('RESUMEN EJECUTIVO', () => soloPrincipal(() => resumenAlDia()));
 }
 
 export function iniciarTareas() {
