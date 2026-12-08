@@ -4,7 +4,7 @@ import { requiereLogin, requiereAcuerdo, requiereAdmin } from '../auth.js';
 import { auditar, ruta, errorPublico, invalidarCache, SIN_RUIDO, pct } from '../util.js';
 import { leerDias, condFecha } from '../filtros.js';
 import { leerTodasLasAlertas } from '../leer-alertas.js';
-import { clasificarAlertasPendientes, ambienteMedios, sentimientoNoticias, condFuentesVisibles } from '../clasificador-medios.js';
+import { clasificarAlertasPendientes, ambienteMedios, sentimientoNoticias, condFuentesVisibles, contarSinClasificar, idsSinClasificar, hayApiKey } from '../clasificador-medios.js';
 import { evaluarCrisis } from '../alertas-crisis.js';
 import { entidadesOcultas, filtrarPorTexto } from '../visibilidad.js';
 
@@ -16,6 +16,8 @@ async function visibilidad(req) {
   const params = [];
   return { ocultas, params, condVis: condFuentesVisibles(ocultas.map(o => o.id), params) };
 }
+
+let reclasificando = null;   // { total } mientras corre la reclasificación de noticias
 
 export default function (app) {
   app.get('/api/fuentes', ...A, ruta(async (req, res) => {
@@ -47,6 +49,24 @@ export default function (app) {
     try { crisis = await evaluarCrisis(false); } catch (e) { console.error('Evaluar crisis:', e.message); }
     invalidarCache();
     res.json({ ...r, clasificadas, crisis: crisis?.generada ? crisis.alerta : null });
+  }));
+
+  // Noticias que la IA no ha clasificado (nuevas, de la versión anterior o con error) y botón para reclasificarlas.
+  // Corre en segundo plano; mientras tanto se puede seguir usando el tablero.
+  app.get('/api/medios/sin-clasificar', ...A, ruta(async (req, res) => {
+    res.json({ total: await contarSinClasificar(), enCurso: !!reclasificando, sinIA: !(await hayApiKey()) });
+  }));
+  app.post('/api/medios/reclasificar', ...A, ruta(async (req, res) => {
+    if (!(await hayApiKey())) throw errorPublico('No hay IA configurada (Ajustes → APIs e IA).');
+    if (reclasificando) return res.json({ ok: true, enCurso: true, pendientes: reclasificando.total });
+    const ids = await idsSinClasificar();
+    if (!ids.length) return res.json({ ok: true, pendientes: 0 });
+    reclasificando = { total: ids.length };
+    clasificarAlertasPendientes({ ids })
+      .then(r => console.log(`[MEDIOS] Reclasificadas ${r.clasificadas} de ${ids.length} (${r.errores} con error)`))
+      .catch(e => console.error('[MEDIOS] Reclasificar:', e.message))
+      .finally(() => { reclasificando = null; invalidarCache(); });
+    res.json({ ok: true, pendientes: ids.length });
   }));
 
   // Cascada de noticias (paginada)
