@@ -42,45 +42,88 @@ async function clasificarLote(items, categorias) {
 Noticias:
 ${lista}
 
-Responde SOLO con un arreglo JSON, un objeto por noticia, en el mismo orden: [{"postura":"...","motivo":"...","tono":"...","categoria":"...","zona":null,"referencia":null,"municipio":null}]`;
-  return extraerJSON(await llamarIA({ tarea: 'clasificar', prompt, maxTokens: 1200 }));
+Responde SOLO con un arreglo JSON, un objeto por noticia, en el mismo orden y con "n" = el número de la noticia: [{"n":1,"postura":"...","motivo":"...","tono":"...","categoria":"...","zona":null,"referencia":null,"municipio":null}]`;
+  // Las noticias son pocas y cuestan centavos: se clasifican aunque el análisis de comentarios ya haya
+  // llegado al tope mensual (si no, se quedaban sin clasificar el resto del mes). Su gasto se registra aparte.
+  const r = extraerJSON(await llamarIA({ tarea: 'clasificar', prompt, maxTokens: 1200, fueraDeTope: true }));
+  const respuestas = Array.isArray(r) ? r : (r && typeof r === "object" ? [r] : []);
+  // Cada respuesta va a su nota por su número; si la IA se saltó alguna, no se corre el orden.
+  // Sin números, solo se confía en el orden cuando vienen todas.
+  if (respuestas.length && respuestas.every(x => Number.isInteger(Number(x?.n)))) {
+    const porNumero = new Map(respuestas.map(x => [Number(x.n), x]));
+    return items.map((_, i) => porNumero.get(i + 1));
+  }
+  return respuestas.length === items.length ? respuestas : items.map(() => undefined);
 }
 
-export async function clasificarAlertasPendientes() {
+export const ERROR_IA = 'Sin clasificar (error IA)';
+const POSTURAS = ['favor', 'contra', 'neutral', 'informativo_propio'];
+// Pendientes de siempre: nuevas o con la versión anterior. «Sin clasificar» también incluye las que la IA no pudo clasificar.
+const COND_PENDIENTE = `(sentimiento_medio IS NULL OR clasif_version IS DISTINCT FROM ${VERSION_CLASIF})`;
+const COND_SIN_CLASIFICAR = `(${COND_PENDIENTE} OR motivo_medio = '${ERROR_IA}')`;
+
+export async function contarSinClasificar() {
+  const { rows: [r] } = await pool.query(`SELECT COUNT(*)::int AS n FROM menciones_alertas WHERE ${COND_SIN_CLASIFICAR}`);
+  return r.n;
+}
+export async function idsSinClasificar() {
+  return (await pool.query(`SELECT id FROM menciones_alertas WHERE ${COND_SIN_CLASIFICAR} ORDER BY creado_en DESC`)).rows.map(r => r.id);
+}
+
+// Guarda lo que dijo la IA de una nota. Devuelve false si la respuesta no sirve (falta o postura inválida).
+async function guardarClasificacion(nota, r, categorias) {
+  if (!r || !POSTURAS.includes(r.postura)) return false;
+  const tema = categorias.find(c => c.toLowerCase() === String(r.categoria || '').toLowerCase()) || 'Otros';
+  const tono = ['buena', 'neutra', 'mala'].includes(r.tono) ? r.tono : 'neutra';
+  const lugar = lugarDe({ referencia: r.referencia });
+  const lugarId = lugar ? await registrarLugar({ texto: lugar.texto, tipo: lugar.tipo, zona: r.zona, municipio: r.municipio }) : null;
+  await pool.query(`UPDATE menciones_alertas SET sentimiento_medio=$1, motivo_medio=$2, tema=$3, zona=$4, lugar_texto=$5, lugar_id=$6, tono=$7, clasif_version=${VERSION_CLASIF} WHERE id=$8`,
+    [r.postura, String(r.motivo || '').slice(0, 150), tema, zonaCanonica(r.zona) || null, lugar?.texto || r.municipio || null, lugarId, tono, nota.id]);
+  return true;
+}
+async function marcarError(id) {
+  await pool.query(`UPDATE menciones_alertas SET sentimiento_medio=COALESCE(sentimiento_medio,'neutral'), motivo_medio=$1, clasif_version=${VERSION_CLASIF} WHERE id=$2`, [ERROR_IA, id]);
+}
+
+// Clasifica las pendientes (cada hora, hasta 150) o, si se pasan `ids`, exactamente esas notas
+// (botón «Reclasificar» en Noticias). Si un grupo falla o la IA deja notas sin respuesta, esas se
+// intentan una por una; solo las que vuelven a fallar quedan como «Sin clasificar (error IA)».
+export async function clasificarAlertasPendientes({ ids = null } = {}) {
   // primero, ponerle nombre de medio a lo que no lo tenga (gratis, sin IA)
   const { rows: sinMedio } = await pool.query(`SELECT id, enlace, fuente_nombre FROM menciones_alertas WHERE medio IS NULL LIMIT 2000`);
   for (const r of sinMedio) await pool.query(`UPDATE menciones_alertas SET medio=$1 WHERE id=$2`, [medioDeEnlace(r.enlace, r.fuente_nombre), r.id]);
 
   await agruparHistorias();
-  if (!(await hayApiKey())) return { clasificadas: 0 };
+  if (!(await hayApiKey())) return { clasificadas: 0, errores: 0, sinIA: true };
   const categorias = await categoriasNoticias();
-  // Pendientes: las nuevas y las clasificadas con la versión anterior (sin tono ni categoría)
-  const { rows: pendientes } = await pool.query(
-    `SELECT id, titulo, resumen FROM menciones_alertas WHERE sentimiento_medio IS NULL OR clasif_version IS DISTINCT FROM ${VERSION_CLASIF}
-     ORDER BY (sentimiento_medio IS NULL) DESC, creado_en DESC LIMIT 150`);
-  let clasificadas = 0;
+  const { rows: pendientes } = ids
+    ? await pool.query(`SELECT id, titulo, resumen FROM menciones_alertas WHERE id = ANY($1) ORDER BY creado_en DESC`, [ids])
+    : await pool.query(`SELECT id, titulo, resumen FROM menciones_alertas WHERE ${COND_PENDIENTE}
+        ORDER BY (sentimiento_medio IS NULL) DESC, creado_en DESC LIMIT 150`);
+  let clasificadas = 0, errores = 0;
   for (let i = 0; i < pendientes.length; i += LOTE) {
     const grupo = pendientes.slice(i, i + LOTE);
-    try {
-      const resultados = await clasificarLote(grupo, categorias);
-      for (let j = 0; j < grupo.length; j++) {
-        const r = resultados[j] || {};
-        const postura = ['favor', 'contra', 'neutral', 'informativo_propio'].includes(r.postura) ? r.postura : 'neutral';
-        const tema = categorias.find(c => c.toLowerCase() === String(r.categoria || '').toLowerCase()) || 'Otros';
-        const tono = ['buena', 'neutra', 'mala'].includes(r.tono) ? r.tono : 'neutra';
-        const lugar = lugarDe({ referencia: r.referencia });
-        const lugarId = lugar ? await registrarLugar({ texto: lugar.texto, tipo: lugar.tipo, zona: r.zona, municipio: r.municipio }) : null;
-        await pool.query(`UPDATE menciones_alertas SET sentimiento_medio=$1, motivo_medio=$2, tema=$3, zona=$4, lugar_texto=$5, lugar_id=$6, tono=$7, clasif_version=${VERSION_CLASIF} WHERE id=$8`,
-          [postura, String(r.motivo || '').slice(0, 150), tema, zonaCanonica(r.zona) || null, lugar?.texto || r.municipio || null, lugarId, tono, grupo[j].id]);
-        clasificadas++;
-      }
-    } catch (e) {
-      if (e instanceof ErrorTope) break; // sin presupuesto: se reintenta después
+    let resultados = null;
+    try { resultados = await clasificarLote(grupo, categorias); }
+    catch (e) {
+      if (e instanceof ErrorTope) break;
       console.error('Clasificando medios, error en lote:', e.message);
-      for (const g of grupo) await pool.query(`UPDATE menciones_alertas SET sentimiento_medio=COALESCE(sentimiento_medio,'neutral'), motivo_medio=COALESCE(motivo_medio,'Sin clasificar (error IA)'), clasif_version=${VERSION_CLASIF} WHERE id=$1`, [g.id]);
+    }
+    const fallidas = [];
+    for (let j = 0; j < grupo.length; j++) {
+      if (resultados && await guardarClasificacion(grupo[j], resultados[j], categorias)) clasificadas++;
+      else fallidas.push(grupo[j]);
+    }
+    for (const nota of fallidas) {
+      let ok = false;
+      if (grupo.length > 1) {
+        try { ok = await guardarClasificacion(nota, (await clasificarLote([nota], categorias))[0], categorias); }
+        catch (e) { console.error('Clasificando medios, nota', nota.id, e.message); }
+      }
+      if (ok) clasificadas++; else { await marcarError(nota.id); errores++; }
     }
   }
-  return { clasificadas };
+  return { clasificadas, errores };
 }
 
 // ── Historias: la misma noticia en varios medios cuenta una sola vez ──
